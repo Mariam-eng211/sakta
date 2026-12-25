@@ -92,10 +92,3 @@ scam message, family alert, report) with a fake Telegram connection.
 | `scripts/seed_demo.py` | Fills the dashboard with test checks |
 | `demo/demo_messages.md` | Fake demo messages based on real scam patterns |
 
-## Privacy
-
-- Check results store only the risk level and scam type, never the message
-- Reports store a redacted copy; reported phone numbers are stored as hashes
-- The API receives a hashed user id, not the Telegram id
-- Logs never contain message text
-- Never commit `.env` or the database
