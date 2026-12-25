@@ -2,5 +2,5 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-os.environ.pop("API_URL", None)
+os.environ.pop("ANTHROPIC_API_KEY", None)
 os.environ.pop("FAKE_API", None)

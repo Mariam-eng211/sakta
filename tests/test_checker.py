@@ -73,13 +73,3 @@ def test_fake_api_mode(monkeypatch):
     monkeypatch.setenv("FAKE_API", "1")
     res = asyncio.run(checker.check("привет", 1, "ru"))
     assert res["risk"] == "danger" and res["source"] == "fake"
-
-
-def test_api_down_falls_back_to_local(monkeypatch):
-    monkeypatch.setenv("API_URL", "http://127.0.0.1:9")  # nothing listens here
-    res = asyncio.run(checker.check(SCAMS[0][1], 1, "ru"))
-    assert res["risk"] == "danger" and res["source"] == "local"
-
-
-def test_api_safe_answer_is_downgraded():
-    assert checker._clean({"risk": "safe", "reason": "ok"}, "ru")["risk"] == "unsure"

@@ -17,8 +17,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+import ai  # noqa: E402
 import checker  # noqa: E402  (after load_dotenv so env vars are set)
-import ocr  # noqa: E402
 import storage  # noqa: E402
 from texts import t  # noqa: E402
 
@@ -49,6 +49,7 @@ def lang_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="Кыргызча", callback_data="lang:ky"),
         InlineKeyboardButton(text="Русский", callback_data="lang:ru"),
+        InlineKeyboardButton(text="English", callback_data="lang:en"),
     ]])
 
 
@@ -74,24 +75,28 @@ async def alert_family(bot: Bot, user: User, reason: str | None) -> int:
     return sent
 
 
-async def run_check(m: Message, bot: Bot, text: str, input_kind: str) -> None:
+async def reply_with_result(m: Message, bot: Bot, res: dict, input_kind: str) -> None:
     user = m.from_user
     lang = lang_of(user)
-    try:
-        res = await checker.check(text, user.id, lang, db)
-    except Exception as e:
-        log.exception("check failed: %s", type(e).__name__)
-        await m.answer(t("error", lang))
-        return
-
     check_id = storage.save_check(db, res["risk"], res["type"], input_kind, res["source"])
-    remember(check_id, text, res["type"])
+    remember(check_id, res.get("text", ""), res["type"])
     log.info("check %s: %s %s via %s", check_id, res["risk"], res["type"], res["source"])
 
     reply = t(res["risk"], lang, reason=res["reason"])
     if res["risk"] == "danger" and await alert_family(bot, user, res["reason"]):
         reply += "\n\n" + t("family_warned", lang)
     await m.answer(reply, reply_markup=result_keyboard(check_id, res["risk"], lang))
+
+
+async def run_check(m: Message, bot: Bot, text: str, input_kind: str) -> None:
+    lang = lang_of(m.from_user)
+    try:
+        res = await checker.check(text, m.from_user.id, lang, db)
+    except Exception as e:
+        log.exception("check failed: %s", type(e).__name__)
+        await m.answer(t("error", lang))
+        return
+    await reply_with_result(m, bot, res, input_kind)
 
 
 # ---------- commands ----------
@@ -146,19 +151,21 @@ async def on_image(m: Message, bot: Bot):
     storage.touch_user(db, m.from_user.id)
     lang = lang_of(m.from_user)
     await m.answer(t("reading_screenshot", lang))
-    file = m.photo[-1] if m.photo else m.document
+    if m.photo:
+        file, media_type = m.photo[-1], "image/jpeg"
+    else:
+        file, media_type = m.document, m.document.mime_type
     buf = await bot.download(file, destination=io.BytesIO())
     try:
-        text = await asyncio.to_thread(ocr.image_to_text, buf.getvalue())
+        res = await checker.check_image(buf.getvalue(), media_type, m.caption or "", m.from_user.id, lang, db)
     except Exception as e:
-        log.exception("ocr failed: %s", type(e).__name__)
-        text = ""
-    if m.caption:
-        text = f"{m.caption} {text}"
-    if len(text.strip()) < 10:
+        log.exception("screenshot check failed: %s", type(e).__name__)
+        await m.answer(t("error", lang))
+        return
+    if res is None:
         await m.answer(t("ocr_failed", lang))
         return
-    await run_check(m, bot, text, "screenshot")
+    await reply_with_result(m, bot, res, "screenshot")
 
 
 @dp.message(F.voice | F.audio | F.video_note)
@@ -208,7 +215,7 @@ async def main() -> None:
     if not token:
         raise SystemExit("BOT_TOKEN is missing. Copy .env.example to .env and add the token from @BotFather.")
     bot = Bot(token)
-    mode = "FAKE_API" if os.getenv("FAKE_API") == "1" else ("API " + os.getenv("API_URL")) if os.getenv("API_URL") else "local rules"
+    mode = "FAKE_API" if os.getenv("FAKE_API") == "1" else f"Claude ({ai.MODEL}) + rules" if ai.available() else "rules only (no ANTHROPIC_API_KEY)"
     log.info("Sakta started, checks via %s", mode)
     await dp.start_polling(bot)
 

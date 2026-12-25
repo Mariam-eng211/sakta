@@ -6,10 +6,10 @@ import ocr
 from texts import REASONS, TEXTS
 
 
-def test_both_languages_have_same_keys():
-    assert TEXTS["ru"].keys() == TEXTS["ky"].keys()
+def test_all_languages_have_same_keys():
+    assert TEXTS["ru"].keys() == TEXTS["ky"].keys() == TEXTS["en"].keys()
     for r in REASONS.values():
-        assert set(r) == {"ru", "ky"}
+        assert set(r) == {"ru", "ky", "en"}
 
 
 def test_no_text_calls_anything_safe():

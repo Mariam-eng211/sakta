@@ -19,6 +19,9 @@ TYPE_NAMES = {
     "relative": "Fake relative",
     "phishing_link": "Fake website link",
     "reported_number": "Reported number",
+    "investment": "Fake investment",
+    "job_offer": "Fake job offer",
+    "marketplace": "Marketplace scam",
     "other": "Other",
 }
 

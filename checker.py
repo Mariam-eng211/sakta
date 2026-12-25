@@ -1,30 +1,30 @@
-"""Talks to Brain's check API, with a local backup so the demo never dies.
+"""Decides DANGER or NOT SURE for a message or screenshot.
 
-API contract (agreed with Brain):
-    POST {API_URL}/check
-    request:  {"text": "...", "lang": "ru" | "ky", "user_id": "<hashed id>"}
-    response: {"risk": "danger" | "unsure", "reason": "one sentence", "type": "fake_bank"}
+Layers:
+    1. Claude (ai.py): reads the message or screenshot, names the trick, explains it
+    2. Link check: lookalike bank and government domains, suspicious domain endings
+    3. Reported-number database: numbers users reported as scams
+    4. Rules: patterns from official warnings, in Kyrgyz and Russian
 
-Modes:
-    FAKE_API=1    -> always "danger" (for building the bot before the API exists)
-    API_URL set   -> ask Brain's API; if it fails or is slow, use local rules
-    API_URL empty -> local rules only
+How they combine:
+    - A strong signal (reported number, fake link, "safe account", request for a code)
+      always means DANGER, whatever the AI says.
+    - Otherwise the AI decides. Without an API key, or if the AI fails, the rules decide.
+    - FAKE_API=1 always answers DANGER (only for building and testing the bot).
 
 Rule: the result is never "safe". Only "danger" or "unsure".
 """
 
-import hashlib
+import asyncio
 import os
 import re
 from difflib import SequenceMatcher
 from urllib.parse import urlparse
 
-import httpx
-
+import ai
+import ocr
 import storage
 from texts import reason
-
-API_TIMEOUT = float(os.getenv("API_TIMEOUT", "8"))
 
 # Real domains that scammers copy. Brain: check and extend this list.
 OFFICIAL_DOMAINS = [
@@ -77,10 +77,6 @@ TYPE_FOR_SIGNAL = {
     "relative": "relative", "bad_link": "phishing_link", "reported_number": "reported_number",
     "urgency": "other",
 }
-
-
-def hashed_user(user_id: int) -> str:
-    return hashlib.sha256(f"sakta-{user_id}".encode()).hexdigest()[:16]
 
 
 # ---------- link check ----------
@@ -147,51 +143,71 @@ def local_check(text: str, lang: str = "ru", conn=None) -> dict:
                 "fake_loan", "prize", "card_blocked", "fake_authority", "urgency"]
     found.sort(key=priority.index)
 
+    base = {"signals": found, "strong": strong, "source": "rules"}
     if strong or len(found) >= 2:
-        return {"risk": "danger", "reason": reason(found[0], lang),
-                "type": TYPE_FOR_SIGNAL[found[0]], "source": "local"}
+        return {**base, "risk": "danger", "reason": reason(found[0], lang), "type": TYPE_FOR_SIGNAL[found[0]]}
     if found:
-        return {"risk": "unsure", "reason": reason(found[0], lang),
-                "type": TYPE_FOR_SIGNAL[found[0]], "source": "local"}
+        return {**base, "risk": "unsure", "reason": reason(found[0], lang), "type": TYPE_FOR_SIGNAL[found[0]]}
 
     # A bare phone number that nobody reported.
     if numbers and len(re.sub(r"[\d\s+\-()]", "", text)) == 0:
-        return {"risk": "unsure", "reason": reason("unknown_number", lang), "type": "other", "source": "local"}
-    return {"risk": "unsure", "reason": reason("nothing_found", lang), "type": "other", "source": "local"}
+        return {**base, "risk": "unsure", "reason": reason("unknown_number", lang), "type": "other"}
+    return {**base, "risk": "unsure", "reason": reason("nothing_found", lang), "type": "other"}
 
 
-def _clean(result: dict, lang: str) -> dict:
-    """Make sure an API answer follows our rules: only danger or unsure, always a reason."""
-    risk = result.get("risk")
-    if risk not in ("danger", "unsure"):
-        risk = "unsure"
-    return {
-        "risk": risk,
-        "reason": result.get("reason") or reason("nothing_found", lang),
-        "type": result.get("type") or "other",
-        "source": result.get("source", "api"),
-    }
-
-
-async def check(text: str, user_id: int, lang: str = "ru", conn=None) -> dict:
-    if os.getenv("FAKE_API") == "1":
-        return {"risk": "danger", "reason": reason("safe_account", lang), "type": "fake_bank", "source": "fake"}
-
-    local = local_check(text, lang, conn)
-    api_url = os.getenv("API_URL", "").rstrip("/")
-    if not api_url:
-        return local
-
-    try:
-        async with httpx.AsyncClient(timeout=API_TIMEOUT) as client:
-            r = await client.post(f"{api_url}/check",
-                                  json={"text": text, "lang": lang, "user_id": hashed_user(user_id)})
-            r.raise_for_status()
-            result = _clean(r.json(), lang)
-    except Exception:
-        return local
-
-    # A strong local signal (reported number, fake link, safe account) always wins.
-    if local["risk"] == "danger" and result["risk"] != "danger":
-        return local
+def combine(rules: dict, ai_result: dict | None) -> dict:
+    """Merge the rules and the AI into one answer."""
+    if ai_result is None or not ai_result.get("reason"):
+        return rules
+    if rules["strong"] and ai_result["risk"] != "danger":
+        return {**rules, "source": "rules"}  # a strong rule hit is never overruled
+    result = {**ai_result, "signals": rules["signals"], "strong": rules["strong"]}
+    if rules["strong"]:
+        result["source"] = "ai+rules"
     return result
+
+
+def _fake(lang: str) -> dict:
+    return {"risk": "danger", "reason": reason("safe_account", lang), "type": "fake_bank",
+            "source": "fake", "signals": [], "strong": False}
+
+
+async def _ai_safe(coro):
+    try:
+        return await coro
+    except Exception as e:  # network, rate limit, auth: fall back to rules
+        ai.log.warning("AI check failed, using rules: %s", type(e).__name__)
+        return None
+
+
+async def check(text: str, user_id: int = 0, lang: str = "ru", conn=None, use_ai: bool = True) -> dict:
+    """Check a text message, link or phone number."""
+    if os.getenv("FAKE_API") == "1":
+        return _fake(lang)
+    rules = local_check(text, lang, conn)
+    ai_result = await _ai_safe(ai.analyze_text(text, lang)) if use_ai and ai.available() else None
+    return {**combine(rules, ai_result), "text": text}
+
+
+async def check_image(data: bytes, media_type: str = "image/jpeg", caption: str = "", user_id: int = 0,
+                      lang: str = "ru", conn=None) -> dict | None:
+    """Check a screenshot. Claude reads it directly; Tesseract OCR is the backup.
+
+    Returns None when no text could be read at all.
+    """
+    if os.getenv("FAKE_API") == "1":
+        return _fake(lang)
+    ai_result = await _ai_safe(ai.analyze_image(data, media_type, caption, lang)) if ai.available() else None
+    if ai_result and ai_result.get("text"):
+        text = f"{caption} {ai_result['text']}".strip()
+    else:
+        try:
+            text = f"{caption} {await asyncio.to_thread(ocr.image_to_text, data)}".strip()
+        except Exception:
+            text = caption
+    if ai_result is None and len(text) < 10:
+        return None
+    rules = local_check(text, lang, conn)
+    if ai_result is None and ai.available():
+        ai_result = await _ai_safe(ai.analyze_text(text, lang))
+    return {**combine(rules, ai_result), "text": text}
